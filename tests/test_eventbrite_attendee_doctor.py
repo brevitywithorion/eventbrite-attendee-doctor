@@ -781,5 +781,134 @@ class SummaryAndCliTests(unittest.TestCase):
                              name)
 
 
+class DiffModeTests(unittest.TestCase):
+    def write(self, rows):
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False)
+        handle.write("\n".join([HEADER] + rows) + "\n")
+        handle.close()
+        self.addCleanup(os.unlink, handle.name)
+        return handle.name
+
+    def run_diff(self, old_rows, new_rows, *args):
+        old = self.write(old_rows)
+        new = self.write(new_rows)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = doctor.main(
+                [new, "--diff", old, "--as-of",
+                 "2026-12-22"] + list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    OLD = [
+        row(order="1", attendee="101"),
+        row(order="2", attendee="102", email="b@acme.example",
+            status="Attending"),
+        row(order="3", attendee="103", email="c@acme.example",
+            ticket="General Admission"),
+        row(order="4", attendee="104", email="d@acme.example",
+            checked="No", checked_date=""),
+        row(order="5", attendee="105", email="e@acme.example"),
+    ]
+    NEW = [
+        row(order="1", attendee="101"),
+        row(order="2", attendee="102", email="b@acme.example",
+            status="Refunded", checked="No", checked_date=""),
+        row(order="3", attendee="103", email="c@acme.example",
+            ticket="VIP"),
+        row(order="4", attendee="104", email="d@acme.example",
+            checked="Yes"),
+        row(order="6", attendee="106", email="f@acme.example"),
+    ]
+
+    def diff_json(self, old_rows, new_rows):
+        _code, out, _err = self.run_diff(old_rows, new_rows,
+                                         "--format", "json")
+        return json.loads(out)["diff"]
+
+    def test_added_removed_changed_unchanged(self):
+        diff = self.diff_json(self.OLD, self.NEW)
+        self.assertEqual([a["attendee_id"]
+                          for a in diff["added"]], ["106"])
+        self.assertEqual([a["attendee_id"]
+                          for a in diff["removed"]], ["105"])
+        self.assertEqual(diff["unchanged"], 1)
+        changed = {a["attendee_id"]: a["changes"]
+                   for a in diff["changed"]}
+        self.assertEqual(sorted(changed),
+                         ["102", "103", "104"])
+        self.assertEqual(changed["102"]["status"],
+                         {"old": "Attending",
+                          "new": "Refunded"})
+        self.assertEqual(changed["103"]["ticket_type"], {
+            "old": "General Admission", "new": "VIP"})
+        self.assertEqual(changed["104"]["checked_in"],
+                         {"old": False, "new": True})
+
+    def test_identical_exports_have_no_differences(self):
+        diff = self.diff_json(self.OLD, self.OLD)
+        self.assertEqual(diff["added"], [])
+        self.assertEqual(diff["removed"], [])
+        self.assertEqual(diff["changed"], [])
+        self.assertEqual(diff["unchanged"], len(self.OLD))
+
+    def test_falls_back_to_order_plus_email(self):
+        old = [row(order="7", attendee="",
+                   email="g@acme.example", checked="No",
+                   checked_date="")]
+        new = [row(order="7", attendee="",
+                   email="g@acme.example", checked="Yes")]
+        diff = self.diff_json(old, new)
+        self.assertEqual(diff["added"], [])
+        self.assertEqual(diff["removed"], [])
+        self.assertEqual(len(diff["changed"]), 1)
+        self.assertIn("checked_in",
+                      diff["changed"][0]["changes"])
+
+    def test_text_report_appends_diff_section(self):
+        _code, out, _err = self.run_diff(self.OLD, self.NEW)
+        self.assertIn("Diff against the old export:", out)
+        self.assertIn("Added: 1  Removed: 1  Changed: 3  "
+                      "Unchanged: 1", out)
+        self.assertIn("status Attending -> Refunded", out)
+        self.assertIn("checked_in no -> yes", out)
+
+    def test_sample_against_clean_example(self):
+        examples = os.path.join(os.path.dirname(__file__),
+                                "..", "examples")
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(
+                io.StringIO()):
+            doctor.main([os.path.join(examples, "clean.csv"),
+                         "--diff",
+                         os.path.join(examples, "sample.csv"),
+                         "--format", "json"])
+        diff = json.loads(out.getvalue())["diff"]
+        self.assertTrue(diff["removed"])
+
+    def test_missing_old_file_exits_two(self):
+        new = self.write([row()])
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(
+                err):
+            code = doctor.main([new, "--diff",
+                                "/nonexistent/old.csv"])
+        self.assertEqual(code, 2)
+        self.assertIn("--diff", err.getvalue())
+
+    def test_without_diff_output_has_no_diff_block(self):
+        path = self.write(self.NEW)
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(
+                io.StringIO()):
+            doctor.main([path, "--format", "json"])
+        self.assertNotIn("diff", json.loads(out.getvalue()))
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(
+                io.StringIO()):
+            doctor.main([path])
+        self.assertNotIn("Diff against", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

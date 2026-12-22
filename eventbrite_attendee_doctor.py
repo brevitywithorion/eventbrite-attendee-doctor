@@ -1235,13 +1235,128 @@ def render_text(summary, findings, opts, as_of, present):
     return "\n".join(lines) + "\n"
 
 
-def render_json(summary, findings, as_of):
+def _diff_key(attendee):
+    if attendee["attendee_id"]:
+        return ("id", attendee["attendee_id"])
+    return ("order", attendee["order_id"], attendee["email"])
+
+
+def _diff_side(attendee):
+    return {
+        "row": attendee["row"],
+        "attendee_id": attendee["attendee_id"] or None,
+        "order_id": attendee["order_id"] or None,
+        "name": attendee["name"] or None,
+        "email": attendee["email"] or None,
+        "status": attendee.get("status_raw")
+        or attendee["status"] or None,
+        "ticket_type": attendee["ticket_type"] or None,
+        "checked_in": attendee["checked_in"],
+    }
+
+
+def diff_attendees(old_attendees, new_attendees):
+    """Compare two exports by attendee id, or order plus email.
+
+    When a key appears more than once, attendees are paired in
+    file order.
+    """
+    def group(items):
+        groups = {}
+        for item in items:
+            groups.setdefault(_diff_key(item), []).append(item)
+        return groups
+
+    old_groups = group(old_attendees)
+    new_groups = group(new_attendees)
+    added, removed, changed = [], [], []
+    unchanged = 0
+    keys = list(old_groups) + [k for k in new_groups
+                               if k not in old_groups]
+    for key in keys:
+        olds = old_groups.get(key, [])
+        news = new_groups.get(key, [])
+        for index in range(max(len(olds), len(news))):
+            old = olds[index] if index < len(olds) else None
+            new = news[index] if index < len(news) else None
+            if old is None:
+                added.append(_diff_side(new))
+                continue
+            if new is None:
+                removed.append(_diff_side(old))
+                continue
+            fields = {}
+            if old["status"] != new["status"]:
+                fields["status"] = {
+                    "old": _diff_side(old)["status"],
+                    "new": _diff_side(new)["status"]}
+            if old["ticket_type"] != new["ticket_type"]:
+                fields["ticket_type"] = {
+                    "old": old["ticket_type"] or None,
+                    "new": new["ticket_type"] or None}
+            if old["checked_in"] != new["checked_in"]:
+                fields["checked_in"] = {
+                    "old": old["checked_in"],
+                    "new": new["checked_in"]}
+            if fields:
+                item = _diff_side(new)
+                item["changes"] = fields
+                changed.append(item)
+            else:
+                unchanged += 1
+    return {"added": added, "removed": removed,
+            "changed": changed, "unchanged": unchanged}
+
+
+def render_diff_text(diff):
+    def label(item):
+        ident = item["attendee_id"] or (
+            "%s/%s" % (item["order_id"] or "-",
+                       item["email"] or "-"))
+        return "%s  %s  %s" % (ident, item["name"] or "-",
+                               item["email"] or "-")
+
+    def show(value):
+        if value is None:
+            return "-"
+        if value is True:
+            return "yes"
+        if value is False:
+            return "no"
+        return str(value)
+
+    lines = ["", "Diff against the old export:",
+             "  Added: %d  Removed: %d  Changed: %d  "
+             "Unchanged: %d"
+             % (len(diff["added"]), len(diff["removed"]),
+                len(diff["changed"]), diff["unchanged"])]
+    for key, title, mark in (("added", "Added attendees:", "+"),
+                             ("removed", "Removed attendees:",
+                              "-")):
+        if diff[key]:
+            lines.append("  " + title)
+            for item in diff[key]:
+                lines.append("    %s %s" % (mark, label(item)))
+    if diff["changed"]:
+        lines.append("  Changed attendees:")
+        for item in diff["changed"]:
+            parts = ["%s %s -> %s" % (name, show(c["old"]),
+                                      show(c["new"]))
+                     for name, c in item["changes"].items()]
+            lines.append("    ~ %s  (%s)"
+                         % (label(item), "; ".join(parts)))
+    return "\n".join(lines) + "\n"
+
+
+def render_json(summary, findings, as_of, diff=None):
     payload = {"tool": "eventbrite-attendee-doctor",
                "version": VERSION,
                "as_of": fmt_dt(as_of),
                "summary": summary,
                "findings": [f.as_dict()
                             for f in findings]}
+    if diff is not None:
+        payload["diff"] = diff
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -1289,6 +1404,11 @@ def build_parser():
                                              "csv"),
                         default="text",
                         help="report format (default text)")
+    parser.add_argument(
+        "--diff", metavar="OLD.csv", default=None,
+        help="compare against an older export by attendee "
+             "id (or order plus email) and report attendees "
+             "added, removed and changed")
     parser.add_argument("--json", action="store_true",
                         help="shortcut for --format json")
     parser.add_argument("--check", action="store_true",
@@ -1416,6 +1536,16 @@ def main(argv=None):
         print("eventbrite-attendee-doctor: %s" % exc,
               file=sys.stderr)
         return 2
+    diff = None
+    if args.diff is not None:
+        try:
+            old_attendees, _f, _p, _r = parse_csv(
+                args.diff, opts)
+        except InputError as exc:
+            print("eventbrite-attendee-doctor: --diff %s: %s"
+                  % (args.diff, exc), file=sys.stderr)
+            return 2
+        diff = diff_attendees(old_attendees, attendees)
     findings = parse_findings + audit(attendees, present,
                                       as_of, opts)
     findings.sort(key=lambda f: (f.severity != "error",
@@ -1423,12 +1553,14 @@ def main(argv=None):
     summary = summarize(attendees, findings, present,
                         as_of, rows)
     if opts["format"] == "json":
-        report = render_json(summary, findings, as_of)
+        report = render_json(summary, findings, as_of, diff)
     elif opts["format"] == "csv":
         report = render_csv(findings)
     else:
         report = render_text(summary, findings, opts,
                              as_of, present)
+        if diff is not None:
+            report += render_diff_text(diff)
     if args.out:
         try:
             with open(args.out, "w",

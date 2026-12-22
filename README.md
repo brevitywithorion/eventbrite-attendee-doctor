@@ -269,6 +269,7 @@ finding per row for a fixing spreadsheet.
 * `--as-of YYYY-MM-DD`: pin the audit date.
 * `--verbose`, `--max-examples N`: finding detail.
 * `--out FILE`: write the report to a file.
+* `--diff OLD.csv`: compare against an older export by attendee id (falling back to order plus email), listing attendees added, removed, and changed in status, ticket type, or checked-in flag.
 * `--version`.
 
 ## Tests
